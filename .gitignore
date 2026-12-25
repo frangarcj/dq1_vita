@@ -1,0 +1,8 @@
+.DS_Store
+node_modules/
+*.apk
+*.obb
+*.vpk
+*.so
+*.pak
+*.elf

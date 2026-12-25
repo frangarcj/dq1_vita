@@ -1,0 +1,26 @@
+name: Something fails
+description: Report a problem with the beta (English or Spanish)
+body:
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where does it fail?
+      options: [Web page (building the data), Starting the game, While playing]
+    validations: { required: true }
+  - type: input
+    id: device
+    attributes:
+      label: Device and version
+      description: Console model and firmware, or browser and system if it is the web page. Which beta?
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and where in the game?
+      description: The place, what you were doing, and what you expected. A photo or screenshot helps a lot.
+    validations: { required: true }
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Attach `ux0:data/dq1v/dqvn1.log`, or paste the error of the web page. Do not attach game files.

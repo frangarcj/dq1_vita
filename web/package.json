@@ -1,0 +1,17 @@
+{
+  "name": "dq1v-web-data-builder",
+  "version": "1.0.0",
+  "description": "Browser-based data builder for the PS Vita version of Dragon Quest (TypeScript port of install.py)",
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "node build.mjs --check",
+    "test": "node test/convert_node.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  },
+  "private": true,
+  "type": "module"
+}

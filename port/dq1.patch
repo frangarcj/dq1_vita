@@ -1,0 +1,369 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2dd0e82..328d076 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -11,11 +11,11 @@ project(dqvn C CXX)
+ include("${VITASDK}/share/vita.cmake" REQUIRED)
+ 
+ # ---- Vita application ------------------------------------------------------------------------------
+-set(VITA_APP_NAME "Dragon Quest V")
++set(VITA_APP_NAME "Dragon Quest")
+ # DQVN_SLOT (1-9): parallel work trees build/run side by side in Vita3K with their own TITLEID (DQVN0000<slot>),
+ # log (dqvn<slot>.log), run cfg, saves and screenshot names. Slot 1 is main.
+ set(DQVN_SLOT "1" CACHE STRING "Parallel install slot 1-9")
+-set(VITA_TITLEID "DQVN0000${DQVN_SLOT}")   # the Unity+Mono experiment (port/) is DQVV00001
++set(VITA_TITLEID "DQ1V0000${DQVN_SLOT}")   # the Unity+Mono experiment (port/) is DQVV00001
+ add_definitions(-DDQVN_SLOT=${DQVN_SLOT})
+ set(VITA_VPKNAME "dqvn")
+ set(VITA_VERSION "01.00")
+@@ -24,7 +24,7 @@ set(VITA_MKSFOEX_FLAGS "-d ATTRIBUTE2=12")
+ set(PSVITAIP "192.168.0.25" CACHE STRING "PSVita IP (for FTP access)")
+ 
+ # DATA_PATH: root of everything read/written at run time (see source/config.h). Shared with port/.
+-set(DATA_PATH "ux0:data/dqv/" CACHE STRING "Data root on the Vita (trailing /)")
++set(DATA_PATH "ux0:data/dq1v/" CACHE STRING "Data root on the Vita (trailing /)")
+ add_definitions(-DDATA_PATH="${DATA_PATH}")
+ 
+ # ---- debug switches ---------------------------------------------------------------------------------
+diff --git a/include/miniunity/assets.hpp b/include/miniunity/assets.hpp
+index 15ea52d..b3a4750 100644
+--- a/include/miniunity/assets.hpp
++++ b/include/miniunity/assets.hpp
+@@ -5,6 +5,7 @@
+ // Material property blocks (colors/floats/vectors/textures/keywords, instanceOwner), Mesh skin data + bounds-on-SetTriangles + revision counter,
+ // Font lookup table, AnimationClip curves (keyed, linear/slerp), AnimationState, Resources::Load(path, ResKind) + typed Load<T> for every kind, memory stats.
+ #pragma once
++#include <memory>
+ #include <string>
+ #include <vector>
+ #include <unordered_map>
+@@ -78,7 +79,9 @@ class Mesh : public Object { public:
+   uint32_t revision = 1; bool dynamic = false; void SetDirty() { revision++; }
+   // WP2 render caches (engine/camera.cpp + engine/backend_vitagl.cpp): u16 index arrays per submesh (valid while `revision` is unchanged) and, for immutable pack meshes,
+   // GL buffer objects (interleaved pos/uv/colour + one index buffer per submesh). Copies start without buffers; the destructor releases them through g_meshGpuFree.
++  struct Moving { std::vector<Vector3> pos; std::vector<Vector2> uv, shown; std::vector<Color32> col; std::vector<uint16_t> idx; std::vector<int> tris; };   // one animated submesh of a DQ1 scene, on its own
+   struct GpuCache {
++    std::vector<Bounds> box; std::vector<std::shared_ptr<Moving>> moving;   // per submesh, built on first use (DQ1 scenes)
+     uint32_t idxRev = 0; std::vector<std::vector<uint16_t>> idx16; std::vector<int> idxMax;
+     unsigned vbo = 0; std::vector<unsigned> ibo;   /* ibo[k] per submesh, ibo[subMeshCount] = tinted colour buffer */ Color tintKey; int tintStable = 0; int vboVerts = 0, vboStride = 0; bool vboUv = false, vboCol = false; int vboFail = 0;
+     GpuCache() {} GpuCache(const GpuCache& o) : idxRev(o.idxRev), idx16(o.idx16), idxMax(o.idxMax) {}
+diff --git a/source/engine/camera.cpp b/source/engine/camera.cpp
+index 397e1e6..39365aa 100644
+--- a/source/engine/camera.cpp
++++ b/source/engine/camera.cpp
+@@ -12,7 +12,10 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdio>
+ #include <cstring>
++#include <memory>
++#include <unordered_map>
+ 
+ namespace miniunity {
+ 
+@@ -157,6 +160,65 @@ static Vector3 MeshCenter(const Mesh* m) {
+ 
+ static std::vector<Color32> s_colScratch;
+ 
++// ---- DQ1 scenes: one map object holds a whole area list, a submesh per area and material -----------------------------------------
++static const std::vector<Bounds>& SubBoxes(const Mesh* m) {
++  std::vector<Bounds>& box = m->gpu.box;
++  if (box.size() == m->subTriangles.size()) return box;
++  box.resize(m->subTriangles.size());
++  for (size_t k = 0; k < box.size(); k++) {
++    Vector3 mn(1e9f, 1e9f, 1e9f), mx(-1e9f, -1e9f, -1e9f);
++    for (int i : m->subTriangles[k]) {
++      if (i < 0 || i >= (int)m->vertices.size()) continue;
++      const Vector3& v = m->vertices[i];
++      mn.x = std::min(mn.x, v.x); mn.y = std::min(mn.y, v.y); mn.z = std::min(mn.z, v.z);
++      mx.x = std::max(mx.x, v.x); mx.y = std::max(mx.y, v.y); mx.z = std::max(mx.z, v.z);
++    }
++    box[k].center = (mn + mx) * 0.5f; box[k].extents = (mx - mn) * 0.5f;
++  }
++  return box;
++}
++static bool BoxOutside(const Matrix4x4& clip, const Bounds& b) {
++  int out = 63;
++  for (int i = 0; i < 8 && out; i++) {
++    float x = b.center.x + (i & 1 ? b.extents.x : -b.extents.x), y = b.center.y + (i & 2 ? b.extents.y : -b.extents.y), z = b.center.z + (i & 4 ? b.extents.z : -b.extents.z);
++    float c[4];
++    for (int r = 0; r < 4; r++) c[r] = clip.m[r] * x + clip.m[r + 4] * y + clip.m[r + 8] * z + clip.m[r + 12];
++    out &= (c[0] < -c[3] ? 1 : 0) | (c[0] > c[3] ? 2 : 0) | (c[1] < -c[3] ? 4 : 0) | (c[1] > c[3] ? 8 : 0) | (c[2] < -c[3] ? 16 : 0) | (c[2] > c[3] ? 32 : 0);
++  }
++  return out != 0;
++}
++// Material names of the converter: dq1_flow__*, dq1_spark__*, dq1_frames_<columns>_<rows>_<stepU>_<stepV>__*. Whole texels only, so the picture stays crisp.
++static bool SceneShift(const Material* mat, Vector2& shift, bool& wraps) {
++  const char* n = mat->name.c_str();
++  if (std::strncmp(n, "dq1_", 4)) return false;
++  int columns, rows; float su, sv;
++  if (!std::strncmp(n + 4, "flow__", 6)) { int s = (int)(Time::time * 5) % 128; shift = Vector2((s % 64) / 64.f, (s / 2) / 64.f); wraps = true; return true; }
++  if (!std::strncmp(n + 4, "spark__", 7)) { int s = (int)(Time::time * 9) % 64; shift = Vector2((s * 11 % 32) / 32.f, (s * 19 % 32) / 32.f); wraps = true; return true; }
++  if (std::sscanf(n + 4, "frames_%d_%d_%f_%f__", &columns, &rows, &su, &sv) == 4 && columns > 0 && rows > 0) {
++    int s = (int)(Time::time * 8) % (columns * rows); shift = Vector2((s % columns) * su, (s / columns) * sv); wraps = false; return true;
++  }
++  return false;
++}
++static Mesh::Moving* MovingPart(const Mesh* m, int sub) {
++  auto& all = m->gpu.moving;
++  if (all.size() != m->subTriangles.size()) all.assign(m->subTriangles.size(), nullptr);
++  if (!all[sub]) {
++    auto part = std::make_shared<Mesh::Moving>();
++    std::unordered_map<int, uint16_t> seen;
++    for (int i : m->subTriangles[sub]) {
++      auto it = seen.find(i);
++      if (it == seen.end()) {
++        it = seen.emplace(i, (uint16_t)part->pos.size()).first;
++        part->pos.push_back(m->vertices[i]); part->uv.push_back(m->uv[i]); part->col.push_back(m->colors32[i]);
++      }
++      part->idx.push_back(it->second); part->tris.push_back(it->second);
++    }
++    part->shown.resize(part->uv.size());
++    all[sub] = part;
++  }
++  return all[sub].get();
++}
++
+ static void RenderCamera(Camera* cam) {
+   RenderTexture* rt = cam->targetTexture ? cam->targetTexture : g_forceTarget;
+   backend::BindTarget(rt);
+@@ -186,11 +248,18 @@ static void RenderCamera(Camera* cam) {
+     float depth = Vector3::Dot(c - cpos, cfwd);
+     Texture* fontTex = (rb.tm && rb.tm->font && rb.tm->font->material) ? rb.tm->font->material->mainTexture : (rb.tm && rb.tm->font ? (Texture*)rb.tm->font->texture : nullptr);
+     int nsub = std::max(1, mesh->subMeshCount());
++    const bool scene = mesh->packId && nsub > 1 && !mesh->instanceOwner && !mesh->dynamic && !rb.tm && mesh->bindposes.empty();
++    Matrix4x4 clip; if (scene) clip = proj * view * s_models.back();
+     for (int sub = 0; sub < nsub; sub++) {
+       Material* mat = sub < (int)rb.r->mats.size() ? rb.r->mats[sub] : nullptr;     // extra submeshes without a material are not rendered
+       if (!mat || !mat->shader) continue;
+       const backend::ShaderDesc* sd = mat->shader->id >= 0 ? backend::ShaderAt(mat->shader->id) : backend::FindShader(mat->shader->name.c_str());     // Shader::id = table index (no strcasecmp scan per item per frame)
+       int q = mat->renderQueue >= 0 ? mat->renderQueue : sd->queue;
++      if (scene && !sd->noMVP) {
++        const Bounds& box = SubBoxes(mesh)[sub];
++        if (BoxOutside(clip, box)) continue;
++        depth = Vector3::Dot(s_models.back().MultiplyPoint(box.center) - cpos, cfwd);
++      }
+       items.push_back(Item{ rb.r, mesh, sub, mat, sd, q, depth, mi, fontTex });
+     }
+   }
+@@ -234,6 +303,14 @@ static void RenderCamera(Camera* cam) {
+       if (it.sub < (int)gc.idx16.size()) { dc.indices16 = gc.idx16[it.sub].data(); dc.maxIndex = gc.idxMax[it.sub]; }
+     }
+     dc.model = s_models[it.mi];
++    Vector2 shift; bool wraps = false;
++    if (m->packId && m->uv.size() == nv && m->colors32.size() == nv && SceneShift(it.mat, shift, wraps)) {
++      if (wraps && tex && tex->wrapMode != TextureWrapMode::Repeat) { tex->wrapMode = TextureWrapMode::Repeat; if (auto* t2 = dynamic_cast<Texture2D*>(tex)) t2->ApplySampler(); }
++      Mesh::Moving* part = MovingPart(m, it.sub);
++      for (size_t i = 0; i < part->uv.size(); i++) part->shown[i] = Vector2(part->uv[i].x + shift.x, part->uv[i].y + shift.y);
++      dc.positions = part->pos.data(); dc.vertexCount = (int)part->pos.size(); dc.uvs = part->shown.data(); dc.colors = part->col.data();
++      dc.indices = part->tris.data(); dc.indices16 = part->idx.data(); dc.indexCount = (int)part->idx.size(); dc.maxIndex = dc.vertexCount - 1; dc.mesh = nullptr;
++    }
+     for (int pass = 0; pass < it.sd->npass; pass++) { dc.pass = pass; backend::Draw(dc); }
+   }
+ }
+diff --git a/source/game/NativeManager.cpp b/source/game/NativeManager.cpp
+index 2615b69..71e9a72 100644
+--- a/source/game/NativeManager.cpp
++++ b/source/game/NativeManager.cpp
+@@ -337,6 +337,7 @@ void NativeManager::cmd_fade() {
+ void NativeManager::cmd_map_color_rate() {
+   Color c; c.r = GetFloat(); c.g = GetFloat(); c.b = GetFloat(); c.a = 1.f;
+   if (m_fld_load) m_fld.SetMaterialColor(c); else Field::SetColor(c);
++  static int shade = -1; int now = (int)(c.r * 10) * 100 + (int)(c.g * 10) * 10 + (int)(c.b * 10); if (now != shade) { shade = now; l_info("MAPCOLOR %.2f %.2f %.2f", c.r, c.g, c.b); }
+ }
+ void NativeManager::cmd_back_color() {
+   Color up, down;
+diff --git a/source/game/Spotlight.cpp b/source/game/Spotlight.cpp
+index 3354848..a567dca 100644
+--- a/source/game/Spotlight.cpp
++++ b/source/game/Spotlight.cpp
+@@ -1,6 +1,7 @@
+ // game/Spotlight.cpp -- OWNER: WP6. Line-by-line port of Spotlight.cs.
+ #include "game/Layout.hpp"
+ #include "game/Spotlight.hpp"
++#include "platform/cfg.hpp"
+ 
+ #include "game/MainLoop.hpp"
+ 
+@@ -56,6 +57,9 @@ void Spotlight::SetSideColor(float r, float g, float b, float a) {
+   if (l_self != nullptr && l_self->m_IsSpot) l_self->m_SideMtl->color = (l_self->m_SideColor = Color(r, g, b, a));
+ }
+ void Spotlight::SetSize(int size) {
++#ifdef DQV_DEV_TOOLS
++  if (Cfg::GetInt("light", 0)) size = Cfg::GetInt("light", 0);      // test runs: see a dark cave without spending torches
++#endif
+   if (l_self != nullptr && l_self->m_IsSpot) {
+     l_self->m_PolySize = size;
+     l_self->m_LightPoly = RemakePolygon(l_self->m_LightPoly, (float)l_self->m_PolySize, l_self->m_Pos, l_self->m_LightColor);
+diff --git a/source/game/WarpTest.cpp b/source/game/WarpTest.cpp
+index d7d45ab..9400cca 100644
+--- a/source/game/WarpTest.cpp
++++ b/source/game/WarpTest.cpp
+@@ -1,6 +1,8 @@
+ #include "game/WarpTest.hpp"
+ 
++#include <psp2/kernel/clib.h>
+ #include <cstdio>
++#include <cmath>
+ #include <cstdlib>
+ #include <cstring>
+ #include <sstream>
+@@ -14,10 +16,13 @@
+ #include "miniunity.hpp"
+ #include "native/native_bridge.hpp"
+ #include "platform/cfg.hpp"
++#include "platform/vita_input.hpp"
+ #include "utils/logger.h"
+ 
+ using namespace miniunity;
+ 
++const char* DqvCurrentScene();
++
+ namespace {
+ std::vector<std::string> g_lines;
+ int g_delay = 450;
+@@ -29,9 +34,68 @@ void CallG(const char* mangled) { auto f = Sym<void (*)(void*)>(mangled); if (f
+ class WarpDriver : public Component {
+ public:
+   size_t next = 0; int waited = 0, wait = 0; bool done = false;
++  int settling = 0, paces = 0; bool walking = false, loose = false, onField = false; double toX = 0, toZ = 0, lastX = 0, lastZ = 0; std::string tapTo; int fighting = 0, fights = 0, still = 0, taps = 0, tapClock = 0, holdOn = 0; std::string scene, from;
++  static bool Where(bool field, double& x, double& z) {
++    if (field) {
++      auto gs = Sym<void* (*)()>("_ZN3fld18FieldPlayerManager12getSingletonEv"); auto gp = Sym<int* (*)(void*)>("_ZN3fld18FieldPlayerManager11getPositionEv");
++      void* fm = gs ? gs() : nullptr; int* v = fm && gp ? gp(fm) : nullptr; if (!v) return false;
++      static int told = 0; if (told++ % 200 == 0) l_info("PLAY: world raw %d %d %d", v[0], v[1], v[2]);
++      x = v[0] / 65536.0; z = v[1] / 65536.0; return true;
++    }
++    auto gp = Sym<int* (*)()>("_ZN3twn17TownPlayerManager11getPositionEv"); int* v = gp ? gp() : nullptr;
++    if (!v) return false;
++    x = v[0] / 4096.0; z = v[2] / 4096.0; return true;
++  }
++  // Scripted player: walks with the pad, presses A, waits for a scene. True while it is busy.
++  bool Busy() {
++    vita_input::g_drive = 0;
++    if (holdOn > 0) { holdOn--; vita_input::g_drive = vita_input::PAD_A; return true; }
++    if (taps > 0) { if (++tapClock % 14 == 0) { taps--; holdOn = 2; } return true; }
++    if (!scene.empty()) {
++      if (strstr(DqvCurrentScene(), scene.c_str())) { l_info("PLAY: in %s", DqvCurrentScene()); scene.clear(); wait = 45; return true; }
++      if (++still > 900) { l_info("PLAY: STUCK waiting for %s in %s", scene.c_str(), DqvCurrentScene()); scene.clear(); next = g_lines.size(); sceClibPrintf("VITA3K_SCREENSHOT zz_stuck\n"); return false; }
++      return true;
++    }
++    if (fighting) {                                                   // `fight`: attack until the battle ends
++      const bool in = strstr(DqvCurrentScene(), "/btl/") != nullptr;
++      if (fighting == 1 && in) { fighting = 2; still = 0; l_info("PLAY: fighting"); }
++      if (fighting == 2 && !in) { l_info("PLAY: fight over in %s", DqvCurrentScene()); fighting = 0; wait = 60; return true; }
++      if (++still > (fighting == 1 ? 1500 : 20000)) { l_info("PLAY: no fight or no end in %s", DqvCurrentScene()); fighting = 0; return false; }
++      if (still % (fighting == 2 ? 18 : 40) < 3) vita_input::g_drive = vita_input::PAD_A;
++      return true;
++    }
++    if (!tapTo.empty()) {                                             // `tapto scene`: go on with what they say until the game moves there
++      if (strstr(DqvCurrentScene(), tapTo.c_str())) { l_info("PLAY: reached %s", DqvCurrentScene()); tapTo.clear(); wait = 60; return true; }
++      if (++still > 9000) { l_info("PLAY: never reached %s, still in %s", tapTo.c_str(), DqvCurrentScene()); tapTo.clear(); return false; }
++      if (still % 30 < 3) vita_input::g_drive = vita_input::PAD_A;
++      return true;
++    }
++    if (settling > 0) { settling--; return true; }                     // `settle n`: wait, running from any battle that comes
++    if (!walking) return false;
++    if (from != DqvCurrentScene()) { l_info("PLAY: now in %s", DqvCurrentScene()); walking = false; wait = 45; return true; }
++    double x = 0, z = 0; if (!Where(onField, x, z)) return true;
++    if (++paces % 150 == 0) l_info("PLAY: on the way (%.3f, %.3f) to (%.2f, %.2f)", x, z, toX, toZ);
++    double dx = toX - x, dz = toZ - z; const double near = onField ? 0.12 : 0.10;
++    if ((std::fabs(dx) < near && std::fabs(dz) < near) || (paces > 200 && std::fabs(dx) < 0.3 && std::fabs(dz) < 0.3 && std::fabs(x - lastX) + std::fabs(z - lastZ) > 0.002)) {   // or stepping over it, back and forth
++      walking = false; return false; }
++    if (std::fabs(x - lastX) + std::fabs(z - lastZ) < 0.002) { if (++still > 20 && still % 16 < 3) { vita_input::g_drive = vita_input::PAD_B; return true; }   // an open message: B closes it
++      if (loose && still > 360) { l_info("PLAY: GAVE UP at (%.2f, %.2f) going to (%.2f, %.2f) in %s", x, z, toX, toZ, DqvCurrentScene()); walking = false; return false; }
++      if (still > 1200) { l_info("PLAY: STUCK at (%.2f, %.2f) going to (%.2f, %.2f) in %s", x, z, toX, toZ, DqvCurrentScene()); walking = false; next = g_lines.size(); sceClibPrintf("VITA3K_SCREENSHOT zz_stuck\n"); return false; } }
++    else still = 0;
++    lastX = x; lastZ = z; int p = 0;
++    if (dx > near) p |= vita_input::PAD_R; else if (dx < -near) p |= vita_input::PAD_L;
++    if (dz > near) p |= vita_input::PAD_D; else if (dz < -near) p |= vita_input::PAD_U;
++    vita_input::g_drive = p; return true;
++  }
+   void Update() override {
+     if (!MainLoop::s_ready || done) return;
+     if (waited < g_delay) { waited++; return; }
++    if ((walking || settling) && strstr(DqvCurrentScene(), "/btl/")) {          // a battle on the way: run (B for the first menu, every other time Down, A: one of both is "Flee")
++      if (!fights++) l_info("PLAY: battle"); const int t = fights % 48; if (fights % 3600 == 0) l_info("PLAY: long battle"); if (fights > 500 && fights < 1000 && fights % 25 == 0) sceClibPrintf("VITA3K_SCREENSHOT lb%04d\n", fights);
++      vita_input::g_drive = t < 3 ? vita_input::PAD_B : t >= 16 && t < 19 && fights / 48 % 2 ? vita_input::PAD_D : t >= 32 && t < 35 ? vita_input::PAD_A : 0; still = 0; return;
++    }
++    if (fights) { l_info("PLAY: battle over after %d", fights); fights = 0; wait = 40; vita_input::g_drive = 0; return; }
++    if (Busy()) return;
+     if (wait > 0) { wait--; return; }
+     while (next < g_lines.size()) {
+       std::string line = g_lines[next++];
+@@ -79,6 +143,41 @@ public:
+         if (sp) sp(fm, v);
+       }
+     }
++    else if (cmd == "townpos") {                                  // log, or set, the hero's place in the current interior (map units)
++      auto gp = Sym<int* (*)()>("_ZN3twn17TownPlayerManager11getPositionEv");
++      int* v = gp ? gp() : nullptr; double x = 0, z = 0;
++      if (v) l_info("WarpTest: hero at (%.3f, %.3f, %.3f)", v[0] / 4096.0, v[1] / 4096.0, v[2] / 4096.0);
++      if (v && (is >> x >> z)) { v[0] = (int)(x * 4096.0); v[1] = 0; v[2] = (int)(z * 4096.0); }
++    }
++    else if (cmd == "walk" || cmd == "roam") { is >> toX >> toZ; onField = cmd == "roam"; walking = true; still = paces = 0; from = DqvCurrentScene(); return true; }   // interior / world map
++    else if (cmd == "loose") loose = true;      // a walk that cannot arrive is reported and the script goes on
++    else if (cmd == "face") { std::string d; is >> d; vita_input::g_drive = d == "up" ? 1 : d == "down" ? 2 : d == "left" ? 4 : 8; wait = 2; return true; }
++    else if (cmd == "endcard") {                                      // where the end card is
++      auto get = Sym<char* (*)()>("_ZN8ceremony17CeremonyEndingFin12getSingletonEv"); char* c = get ? get() : nullptr;
++      if (c) l_info("PLAY: end card running=%d counters=%d,%d title=%d animation=%x at %d of %d", c[4], *(short*)(c + 16), *(short*)(c + 18), c[20], *(int*)(c + 32 + 128), *(int*)(c + 32 + 132), *(int*)(c + 32 + 52));
++    }
++    else if (cmd == "strict") loose = false;
++    else if (cmd == "settle") { is >> settling; return true; }
++    else if (cmd == "fight") { fighting = 1; still = 0; return true; }
++    else if (cmd == "tapto") { is >> tapTo; still = 0; return true; }
++    else if (cmd == "level" || cmd == "wear" || cmd == "carry" || cmd == "bag") {   // the game's own level-up and equipment, for the first hero
++      char* party = Sym<char*>("_ZN6status7g_PartyE"); auto who = Sym<char* (*)(void*, int)>("_ZN6status11PartyStatus15getPlayerStatusEi");
++      char* hero = party && who ? who(party, 0) : nullptr; is >> a;
++      if (!hero) l_error("PLAY: no hero");
++      else if (cmd == "level") { Sym<void (*)(void*, int)>("_ZN6status12PlayerStatus7levelupEi")(hero, (int)a); Sym<void (*)(void*)>("_ZN6status14HaveStatusInfo8recoveryEv")(hero + 8); }
++      else if (cmd == "carry") Sym<int (*)(void*, int)>("_ZN6status8HaveItem3addEi")(hero + 244, (int)a);
++      else if (cmd == "wear") Sym<int (*)(void*, int)>("_ZN6status14HaveStatusInfo16setItemEquipmentEi")(hero + 8, (int)a);
++      else {
++        std::string all; auto get = Sym<int (*)(const void*, int)>("_ZNK6status12BaseHaveItem7getItemEi"); const int n = Sym<int (*)(const void*)>("_ZNK6status12BaseHaveItem11getMaxCountEv")(hero + 244);
++        for (int i = 0; i < n && i < 32; i++) if (int id = get(hero + 244, i)) all += " " + std::to_string(id);
++        l_info("PLAY: bag:%s", all.c_str());
++      }
++    }
++    else if (cmd == "key") { std::string k; is >> k; vita_input::g_drive = k == "a" ? vita_input::PAD_A : k == "b" ? vita_input::PAD_B : k == "x" ? vita_input::PAD_X : k == "y" ? vita_input::PAD_Y : k == "up" ? 1 : k == "down" ? 2 : k == "left" ? 4 : 8; wait = 3; return true; }
++    else if (cmd == "press") { taps = 1; is >> taps; tapClock = 0; return true; }
++    else if (cmd == "scene") { is >> scene; still = 0; return true; }
++    else if (cmd == "where") { double x = 0, z = 0; Where(strstr(DqvCurrentScene(), "world") != nullptr, x, z); l_info("PLAY: at (%.2f, %.2f) in %s", x, z, DqvCurrentScene()); }
++    else if (cmd == "shot") { std::string n; is >> n; sceClibPrintf("VITA3K_SCREENSHOT %s\n", n.c_str()); }
+     else if (cmd == "firsttown") CallG("_ZN6Global14startFirstTownEv");
+     else if (cmd == "debugtown") CallG("_ZN6Global14startDebugTownEv");
+     else if (cmd == "field") CallG("_ZN6Global10startFieldEv");
+diff --git a/source/platform/vita_input.cpp b/source/platform/vita_input.cpp
+index ce3606e..0e14643 100644
+--- a/source/platform/vita_input.cpp
++++ b/source/platform/vita_input.cpp
+@@ -35,6 +35,7 @@ const char* DqvCurrentScene();                 // game/NativeManager.cpp: last m
+  */
+ namespace vita_input {
+ 
++int g_drive = 0;
+ static State g_state;
+ static unsigned g_prevButtons;
+ static bool g_swapConfirm;
+@@ -326,7 +327,7 @@ void Poll() {
+     smp[ns++] = { (b & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE)) != 0, g_state.pointerX, g_state.pointerY };
+     g_state.held = 0;
+   } else {
+-    g_state.held = ButtonsToPad(b, lx, ly, rx);
++    g_state.held = ButtonsToPad(b, lx, ly, rx) | g_drive;
+     // pre-game (logos, title): a face button taps the screen centre for two frames
+     if (g_preGame && (edge & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE | SCE_CTRL_TRIANGLE | SCE_CTRL_SQUARE))) g_synthTap = 2;
+     if (g_synthTap > 0) { g_synthTap--; smp[ns++] = { true, Layout::SurfaceW() * 0.5f, Layout::SurfaceH() * 0.5f }; g_state.held = 0; }
+diff --git a/source/platform/vita_input.hpp b/source/platform/vita_input.hpp
+index 5d33af9..97e8f84 100644
+--- a/source/platform/vita_input.hpp
++++ b/source/platform/vita_input.hpp
+@@ -37,6 +37,7 @@ void Poll();                  // fills Input.touches / touchCount / escapeDown a
+ const State& GetState();
+ void SetPreGame(bool pre);    // true until the first GameUpdate: any face button = a tap at the screen centre (Boot logos / title)
+ void InjectTap(float x, float y, int holdFrames = 4);   // synthesise a finger tap at logical surface pixels (bottom-left origin): what the pointer cursor generates, for pad shortcuts that must press a touch-only button
++extern int g_drive;           // pad word added by the scripted walker (game/WarpTest.cpp)
+ bool ScriptActive();          // an input script was loaded and has events left
+ 
+ // 06 §2: raw front-panel coordinates (0..1919, 0..1087) -> logical surface pixels, origin bottom-left. False if outside the surface.

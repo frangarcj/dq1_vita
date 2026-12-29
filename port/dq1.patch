@@ -47,6 +47,24 @@ index 15ea52d..b3a4750 100644
      uint32_t idxRev = 0; std::vector<std::vector<uint16_t>> idx16; std::vector<int> idxMax;
      unsigned vbo = 0; std::vector<unsigned> ibo;   /* ibo[k] per submesh, ibo[subMeshCount] = tinted colour buffer */ Color tintKey; int tintStable = 0; int vboVerts = 0, vboStride = 0; bool vboUv = false, vboCol = false; int vboFail = 0;
      GpuCache() {} GpuCache(const GpuCache& o) : idxRev(o.idxRev), idx16(o.idx16), idxMax(o.idxMax) {}
+diff --git a/lib/so_util/so_util.c b/lib/so_util/so_util.c
+index 11c2520..ca0cb97 100644
+--- a/lib/so_util/so_util.c
++++ b/lib/so_util/so_util.c
+@@ -263,7 +263,12 @@ static int so_load_internal(so_module *mod, SceUID so_blockid, void *so_data, ui
+ 				mod->n_data++;
+ 			}
+ 
+-			sceClibMemset(prog_data + mod->phdr[i].p_filesz, 0, prog_size - mod->phdr[i].p_filesz);
++			// From the end of the file's bytes to the end of the block. The segment may begin before the block, in the
++			// last page of the one before it, so p_filesz can be more than prog_size.
++			uintptr_t zero_from = mod->phdr[i].p_vaddr + mod->phdr[i].p_filesz;
++			uintptr_t zero_to = (uintptr_t)prog_data + prog_size;
++			if (zero_from < zero_to)
++				sceClibMemset((void *)zero_from, 0, zero_to - zero_from);
+ 			sceClibMemcpy((void *)mod->phdr[i].p_vaddr, (void *)((uintptr_t)so_data + mod->phdr[i].p_offset), mod->phdr[i].p_filesz);
+ 		}
+ 	}
 diff --git a/source/engine/camera.cpp b/source/engine/camera.cpp
 index 397e1e6..39365aa 100644
 --- a/source/engine/camera.cpp

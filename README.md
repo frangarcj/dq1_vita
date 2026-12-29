@@ -8,7 +8,7 @@ the maps, story, texts, monsters, numbers and music of the first game, with the 
 **You need your own Android copy of both games.** Neither is included; a web page puts them together on your computer.
 
 Status: **beta** ([Releases](../../releases)). The whole story was played to the end in the Vita3K emulator, with testing aids (level 30, no damage taken, jumps between places).
-**It has not been run on a real Vita yet, and nobody has played it normally from start to finish.** Reports are welcome in [Issues](../../issues).
+**On a real Vita only the start has been checked (beta2: title screen and a new game), and nobody has played it normally from start to finish.** Reports are welcome in [Issues](../../issues).
 
 This is an unofficial fan project, not made or endorsed by Square Enix.
 

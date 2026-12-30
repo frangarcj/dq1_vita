@@ -26,7 +26,7 @@ index 2dd0e82..328d076 100644
  
  # ---- debug switches ---------------------------------------------------------------------------------
 diff --git a/include/miniunity/assets.hpp b/include/miniunity/assets.hpp
-index 15ea52d..b3a4750 100644
+index 15ea52d..e2400d1 100644
 --- a/include/miniunity/assets.hpp
 +++ b/include/miniunity/assets.hpp
 @@ -5,6 +5,7 @@
@@ -37,7 +37,7 @@ index 15ea52d..b3a4750 100644
  #include <string>
  #include <vector>
  #include <unordered_map>
-@@ -78,7 +79,9 @@ class Mesh : public Object { public:
+@@ -78,9 +79,11 @@ class Mesh : public Object { public:
    uint32_t revision = 1; bool dynamic = false; void SetDirty() { revision++; }
    // WP2 render caches (engine/camera.cpp + engine/backend_vitagl.cpp): u16 index arrays per submesh (valid while `revision` is unchanged) and, for immutable pack meshes,
    // GL buffer objects (interleaved pos/uv/colour + one index buffer per submesh). Copies start without buffers; the destructor releases them through g_meshGpuFree.
@@ -45,8 +45,20 @@ index 15ea52d..b3a4750 100644
    struct GpuCache {
 +    std::vector<Bounds> box; std::vector<std::shared_ptr<Moving>> moving;   // per submesh, built on first use (DQ1 scenes)
      uint32_t idxRev = 0; std::vector<std::vector<uint16_t>> idx16; std::vector<int> idxMax;
-     unsigned vbo = 0; std::vector<unsigned> ibo;   /* ibo[k] per submesh, ibo[subMeshCount] = tinted colour buffer */ Color tintKey; int tintStable = 0; int vboVerts = 0, vboStride = 0; bool vboUv = false, vboCol = false; int vboFail = 0;
+-    unsigned vbo = 0; std::vector<unsigned> ibo;   /* ibo[k] per submesh, ibo[subMeshCount] = tinted colour buffer */ Color tintKey; int tintStable = 0; int vboVerts = 0, vboStride = 0; bool vboUv = false, vboCol = false; int vboFail = 0;
++    unsigned vbo = 0; std::vector<unsigned> ibo;   /* ibo[k] per submesh, ibo[subMeshCount] = tinted colour buffer */ Color tintKey; int tintStable = 0; int vboVerts = 0, vboStride = 0; bool vboUv = false, vboCol = false; int vboFail = 0; size_t vboBytes = 0;
      GpuCache() {} GpuCache(const GpuCache& o) : idxRev(o.idxRev), idx16(o.idx16), idxMax(o.idxMax) {}
+     GpuCache& operator=(const GpuCache& o) { idxRev = o.idxRev; idx16 = o.idx16; idxMax = o.idxMax; return *this; } };
+   mutable GpuCache gpu;
+@@ -88,7 +91,7 @@ class Mesh : public Object { public:
+   uint32_t packId = 0;                                                            // source gid (0 = runtime mesh)
+   Object* instanceOwner = nullptr;                                                // MeshFilter whose `.mesh` getter created this per-filter instance
+   int vertexCount() const { return (int)vertices.size(); } };
+-extern void (*g_meshGpuFree)(unsigned vbo, const std::vector<unsigned>& ibo);   // set by the backend
++extern void (*g_meshGpuFree)(unsigned vbo, const std::vector<unsigned>& ibo, size_t bytes);   // set by the backend
+ class Font : public Object { public:   // static bitmap fonts (Unity "Font" with m_CharacterRects): SE-GARRIR (EN, 218 glyphs, 256x256 A8), GMaruGoPro-M(JA 9911), FOTK-YDHopeL(KO), FZHTK_TL(TC), FZHTK_SL(SC)
+   struct CharInfo { int index; Rect uv; Rect vert; float width; bool flipped; };   // verbatim from CharacterRects
+   std::vector<CharInfo> chars; Material* material = nullptr; Texture2D* texture = nullptr; float lineSpacing = 0, ascent = 0, fontSize = 0, pixelScale = 0.1f;
 diff --git a/lib/so_util/so_util.c b/lib/so_util/so_util.c
 index 11c2520..ca0cb97 100644
 --- a/lib/so_util/so_util.c
@@ -65,6 +77,48 @@ index 11c2520..ca0cb97 100644
  			sceClibMemcpy((void *)mod->phdr[i].p_vaddr, (void *)((uintptr_t)so_data + mod->phdr[i].p_offset), mod->phdr[i].p_filesz);
  		}
  	}
+diff --git a/source/engine/backend_vitagl.cpp b/source/engine/backend_vitagl.cpp
+index 4c1c6f6..7e31c01 100644
+--- a/source/engine/backend_vitagl.cpp
++++ b/source/engine/backend_vitagl.cpp
+@@ -61,7 +61,7 @@ static GLuint MakeTexture(int w, int h, int fmt, const void* px) {
+ }
+ 
+ static bool LoadCg(int i);
+-static void FreeMeshBuffers(unsigned vbo, const std::vector<unsigned>& ibo);
++static void FreeMeshBuffers(unsigned vbo, const std::vector<unsigned>& ibo, size_t bytes);
+ 
+ bool Init(int viewW, int viewH, int viewX0, int viewY0, bool rotated90) {
+   if (g_inited) return true;
+@@ -316,7 +316,8 @@ static inline uint8_t Mul8(uint8_t a, float t) { float v = a * t + 0.5f; return
+ // ---- GL buffer objects for immutable pack meshes (FLD maps, fbx models): uploaded once, drawn without per-frame copies of the vertex arrays into vitaGL's pool.
+ static size_t g_vboBytes = 0;
+ static constexpr size_t kVboBudget = 24u * 1024 * 1024;       // vitaGL pool bytes spent on static buffers; beyond that meshes keep using client arrays
+-static void FreeMeshBuffers(unsigned vbo, const std::vector<unsigned>& ibo) {
++static void FreeMeshBuffers(unsigned vbo, const std::vector<unsigned>& ibo, size_t bytes) {
++  g_vboBytes -= bytes;      // or the maps left behind use the budget up, and every later one is copied each frame
+   if (vbo) { GLuint b = vbo; glDeleteBuffers(1, &b); }
+   for (unsigned i : ibo) if (i) { GLuint b = i; glDeleteBuffers(1, &b); }
+ }
+@@ -328,7 +329,8 @@ static bool EnsureMeshBuffers(const Mesh* m) {
+   bool uv = m->uv.size() == n, col = m->colors32.size() == n;
+   int stride = 12 + (uv ? 8 : 0) + (col ? 4 : 0);
+   size_t idxBytes = 0; for (auto& t : m->subTriangles) idxBytes += t.size() * 2;
+-  if (n < 16 || n > 65535 || !m->colors.empty() || g_vboBytes + n * stride + idxBytes > kVboBudget) { g.vboFail = 1; return false; }
++  if (n < 16 || n > 65535 || !m->colors.empty()) { g.vboFail = 1; return false; }
++  if (g_vboBytes + n * stride + idxBytes > kVboBudget) return false;      // for now: another map may go
+   std::vector<uint8_t> buf(n * stride);
+   for (size_t i = 0; i < n; i++) {
+     uint8_t* p = &buf[i * stride];
+@@ -350,7 +352,7 @@ static bool EnsureMeshBuffers(const Mesh* m) {
+     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+     g.ibo[k] = ib;
+   }
+-  g_vboBytes += buf.size() + idxBytes;
++  g.vboBytes = buf.size() + idxBytes; g_vboBytes += g.vboBytes;
+   s_arrayBuf = 0;
+   return true;
+ }
 diff --git a/source/engine/camera.cpp b/source/engine/camera.cpp
 index 397e1e6..39365aa 100644
 --- a/source/engine/camera.cpp
@@ -180,6 +234,21 @@ index 397e1e6..39365aa 100644
      for (int pass = 0; pass < it.sd->npass; pass++) { dc.pass = pass; backend::Draw(dc); }
    }
  }
+diff --git a/source/engine/components.cpp b/source/engine/components.cpp
+index d97e3d9..855e0d9 100644
+--- a/source/engine/components.cpp
++++ b/source/engine/components.cpp
+@@ -11,8 +11,8 @@
+ 
+ namespace miniunity {
+ 
+-void (*g_meshGpuFree)(unsigned, const std::vector<unsigned>&) = nullptr;
+-Mesh::~Mesh() { if ((gpu.vbo || !gpu.ibo.empty()) && g_meshGpuFree) g_meshGpuFree(gpu.vbo, gpu.ibo); }
++void (*g_meshGpuFree)(unsigned, const std::vector<unsigned>&, size_t) = nullptr;
++Mesh::~Mesh() { if ((gpu.vbo || !gpu.ibo.empty()) && g_meshGpuFree) g_meshGpuFree(gpu.vbo, gpu.ibo, gpu.vboBytes); }
+ 
+ // ------------------------------------------------------------------------------------------------ Material
+ Material::Material(Shader* s) : shader(s) { name = s ? s->name : ""; }
 diff --git a/source/game/NativeManager.cpp b/source/game/NativeManager.cpp
 index 2615b69..71e9a72 100644
 --- a/source/game/NativeManager.cpp
